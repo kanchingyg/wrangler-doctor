@@ -84,6 +84,8 @@ export interface DiagnoseOptions {
  * Normalized set of Worker binding names grouped by binding category.
  */
 export interface BindingSet {
+  /** Any other binding section, keyed by its Wrangler config key (for example `ratelimits`). */
+  [section: string]: string[];
   /** D1 database binding names (`d1_databases`). */
   d1_databases: string[];
   /** KV namespace binding names (`kv_namespaces`). */

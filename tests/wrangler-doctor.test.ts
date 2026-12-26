@@ -342,3 +342,102 @@ describe("wrangler-doctor/test harness", () => {
     expect(rollbackRes.status).toBe("rollback");
   });
 });
+
+describe("env-matrix binding discovery", () => {
+  const envFindings = (dir: string) =>
+    diagnoseProject({ projectDir: dir }).findings.filter((f) => f.engine === "env-matrix");
+
+  // Every binding section of Wrangler 4.177.0, plus one that does not exist yet.
+  const byBinding = [
+    "kv_namespaces", "r2_buckets", "d1_databases", "vectorize", "ai_search_namespaces", "ai_search",
+    "agent_memory", "hyperdrive", "services", "analytics_engine_datasets", "dispatch_namespaces",
+    "mtls_certificates", "pipelines", "k2", "secrets_store_secrets", "artifacts", "unsafe_hello_world",
+    "flagship", "realtimekit", "worker_loaders", "vpc_services", "vpc_networks", "oidc_tokens",
+    "federated_credentials", "workflows", "some_future_binding"
+  ];
+  const single = ["browser", "analytics", "ai", "images", "media", "otlp", "stream", "version_metadata"];
+
+  test("reads every binding section, and flags those an env drops", () => {
+    const dir = makeTempProject();
+    const config: Record<string, unknown> = { name: "w", env: { production: {} } };
+    const names: string[] = [];
+    const add = (section: string) => {
+      const name = `B_${section.toUpperCase()}`;
+      names.push(name);
+      return name;
+    };
+    for (const s of byBinding) config[s] = [{ binding: add(s) }];
+    for (const s of single) config[s] = { binding: add(s) };
+    config.ratelimits = [{ name: add("ratelimits") }];
+    config.send_email = [{ name: add("send_email") }];
+    config.durable_objects = { bindings: [{ name: add("durable_objects"), class_name: "A" }] };
+    config.unsafe = { bindings: [{ name: add("unsafe"), type: "x" }] };
+    config.queues = { producers: [{ binding: add("queues"), queue: "q" }] };
+    config.secrets = { required: [add("secrets")] };
+    // assets and logfwdr are inherited by named environments, so they must not raise WD101.
+    config.assets = { binding: "B_ASSETS" };
+    config.logfwdr = { bindings: [{ name: "B_LOGFWDR", destination: "d" }] };
+    writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify(config));
+    writeFileSync(
+      join(dir, "src/index.ts"),
+      [...names, "B_ASSETS", "B_LOGFWDR"].map((n) => `env.${n};`).join("\n")
+    );
+
+    const found = envFindings(dir);
+    expect(found.filter((f) => f.ruleId === "WD102")).toEqual([]);
+    expect(found.filter((f) => f.ruleId === "WD101").map((f) => f.binding).sort()).toEqual(names.sort());
+  });
+
+  test("reads name-keyed and single-table bindings from TOML", () => {
+    const dir = makeTempProject();
+    writeFileSync(
+      join(dir, "wrangler.toml"),
+      `name = "w"
+[[ratelimits]]
+name = "LIMITER"
+[[send_email]]
+name = "MAIL"
+[[containers]]
+name = "NOT_A_BINDING"
+[[analytics_engine_datasets]]
+binding = "STATS"
+[browser]
+binding = "BROWSER"
+`
+    );
+    writeFileSync(join(dir, "src/index.ts"), "env.LIMITER; env.MAIL; env.STATS; env.BROWSER; env.NOT_A_BINDING;");
+    expect(envFindings(dir).map((f) => f.binding)).toEqual(["NOT_A_BINDING"]);
+  });
+
+  test("resolves Env through extends and ignores unrelated Env interfaces in runtime types", () => {
+    const dir = makeTempProject();
+    writeFileSync(
+      join(dir, "wrangler.jsonc"),
+      JSON.stringify({
+        name: "w",
+        ratelimits: [{ name: "LIMITER" }],
+        durable_objects: { bindings: [{ name: "CHAT", class_name: "Chat" }] }
+      })
+    );
+    const dts = (members: string) => `interface __BaseEnv_Env {
+${members}
+}
+declare namespace Cloudflare {
+	interface GlobalProps { mainModule: typeof import("./src/index"); }
+	interface Env extends __BaseEnv_Env {}
+}
+interface Env extends __BaseEnv_Env {}
+declare module "x" {
+    interface Env {
+    }
+}
+`;
+    const full = `\t// }\n\tLIMITER: RateLimit;\n\tCHAT: DurableObjectNamespace<{ a: 1 }>;`;
+    writeFileSync(join(dir, "worker-configuration.d.ts"), dts(full));
+    expect(envFindings(dir)).toEqual([]);
+
+    // Real drift is still reported.
+    writeFileSync(join(dir, "worker-configuration.d.ts"), dts("\tLIMITER: RateLimit;\n\tOLD: string;"));
+    expect(envFindings(dir).map((f) => f.binding).sort()).toEqual(["CHAT", "OLD"]);
+  });
+});

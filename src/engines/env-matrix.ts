@@ -75,6 +75,25 @@ export function stripJsonComments(input: string): string {
   return out.replace(/,\s*([}\]])/g, "$1");
 }
 
+// Binding sections are discovered by shape, not listed one by one, so new Wrangler binding types
+// are picked up automatically. These sections name their bindings `name` instead of `binding`.
+const NAME_KEYED = new Set(["durable_objects", "ratelimits", "send_email", "logfwdr", "unsafe"]);
+// Sections that never hold bindings of this Worker.
+const NOT_BINDINGS = new Set(["env", "vars", "secrets", "define", "migrations", "previews"]);
+// Named environments inherit these from the top level (Wrangler's `inheritable()` keys).
+const INHERITED = new Set(["assets", "logfwdr"]);
+
+function addBinding(set: BindingSet, section: string, name: string): void {
+  (set[section === "queues" ? "queues_producers" : section] ??= []).push(name);
+}
+
+function findBindingNames(value: unknown, field: "binding" | "name"): string[] {
+  if (!value || typeof value !== "object") return [];
+  const own = (value as Record<string, unknown>)[field];
+  if (typeof own === "string") return [own];
+  return Object.values(value).flatMap((v) => findBindingNames(v, field));
+}
+
 function extractBindingsFromRawObj(obj: Record<string, unknown>): {
   set: BindingSet;
   present: Partial<Record<keyof BindingSet, boolean>>;
@@ -82,61 +101,23 @@ function extractBindingsFromRawObj(obj: Record<string, unknown>): {
   const set = emptyBindingSet();
   const present: Partial<Record<keyof BindingSet, boolean>> = {};
 
-  const arrayNameKey = (
-    prop: string,
-    field: "binding" | "name",
-    targetKey: keyof BindingSet
-  ) => {
-    if (Array.isArray(obj[prop])) {
-      present[targetKey] = true;
-      for (const item of obj[prop] as Record<string, unknown>[]) {
-        const val = item?.[field] ?? item?.binding ?? item?.name;
-        if (typeof val === "string") set[targetKey].push(val);
-      }
-    }
-  };
-
-  arrayNameKey("d1_databases", "binding", "d1_databases");
-  arrayNameKey("kv_namespaces", "binding", "kv_namespaces");
-  arrayNameKey("r2_buckets", "binding", "r2_buckets");
-  arrayNameKey("services", "binding", "services");
-  arrayNameKey("workflows", "binding", "workflows");
-  arrayNameKey("hyperdrive", "binding", "hyperdrive");
-  arrayNameKey("vectorize", "binding", "vectorize");
-
-  if (obj.queues && typeof obj.queues === "object") {
-    const q = obj.queues as Record<string, unknown>;
-    if (Array.isArray(q.producers)) {
-      present.queues_producers = true;
-      for (const p of q.producers as Record<string, unknown>[]) {
-        const b = p?.binding;
-        if (typeof b === "string") set.queues_producers.push(b);
-      }
-    }
-  }
-
-  if (obj.durable_objects && typeof obj.durable_objects === "object") {
-    const d = obj.durable_objects as Record<string, unknown>;
-    if (Array.isArray(d.bindings)) {
-      present.durable_objects = true;
-      for (const b of d.bindings as Record<string, unknown>[]) {
-        const name = b?.name ?? b?.binding;
-        if (typeof name === "string") set.durable_objects.push(name);
-      }
+  for (const [section, value] of Object.entries(obj)) {
+    if (NOT_BINDINGS.has(section)) continue;
+    for (const name of findBindingNames(value, NAME_KEYED.has(section) ? "name" : "binding")) {
+      addBinding(set, section, name);
+      present[section === "queues" ? "queues_producers" : section] = true;
     }
   }
 
   if (obj.vars && typeof obj.vars === "object" && !Array.isArray(obj.vars)) {
     present.vars = true;
-    for (const k of Object.keys(obj.vars as Record<string, unknown>)) {
-      set.vars.push(k);
-    }
+    set.vars.push(...Object.keys(obj.vars));
   }
 
-  if (obj.ai && typeof obj.ai === "object" && !Array.isArray(obj.ai)) {
-    present.ai = true;
-    const b = (obj.ai as Record<string, unknown>).binding;
-    if (typeof b === "string") set.ai.push(b);
+  const required = (obj.secrets as { required?: unknown } | undefined)?.required;
+  if (Array.isArray(required)) {
+    present.secrets = true;
+    for (const name of required) if (typeof name === "string") addBinding(set, "secrets", name);
   }
 
   return { set, present };
@@ -172,10 +153,15 @@ function parseTomlMinimal(content: string, configPath: string): ParsedWorkerConf
     const target = envName ? (envBindings[envName] ??= emptyBindingSet()) : topLevel;
     const present = envName ? (rawEnvPresent[envName] ??= {}) : {};
 
-    const b = typeof record.binding === "string" ? record.binding : typeof record.name === "string" ? record.name : undefined;
+    const root = type.split(".")[0];
+    const raw = NAME_KEYED.has(root) ? record.name : record.binding;
+    const b = typeof raw === "string" ? raw : undefined;
+    if (b && !NOT_BINDINGS.has(root)) {
+      addBinding(target, root, b);
+      present[root === "queues" ? "queues_producers" : root] = true;
+    }
+
     if (type === "d1_databases" && b) {
-      target.d1_databases.push(b);
-      present.d1_databases = true;
       if (!envName) {
         d1Configs.push({
           binding: b,
@@ -183,15 +169,7 @@ function parseTomlMinimal(content: string, configPath: string): ParsedWorkerConf
           migrations_dir: typeof record.migrations_dir === "string" ? record.migrations_dir : undefined
         });
       }
-    } else if (type === "kv_namespaces" && b) {
-      target.kv_namespaces.push(b);
-      present.kv_namespaces = true;
-    } else if (type === "r2_buckets" && b) {
-      target.r2_buckets.push(b);
-      present.r2_buckets = true;
     } else if (type === "services" && b) {
-      target.services.push(b);
-      present.services = true;
       serviceEntries.push({
         binding: b,
         service: typeof record.service === "string" ? record.service : "",
@@ -199,8 +177,6 @@ function parseTomlMinimal(content: string, configPath: string): ParsedWorkerConf
         envScope: envName ?? "top-level"
       });
     } else if (type === "workflows" && b) {
-      target.workflows.push(b);
-      present.workflows = true;
       if (!envName && typeof record.class_name === "string") {
         workflowClasses.push({
           binding: b,
@@ -209,12 +185,7 @@ function parseTomlMinimal(content: string, configPath: string): ParsedWorkerConf
           script_name: typeof record.script_name === "string" ? record.script_name : undefined
         });
       }
-    } else if (type === "queues.producers" && b) {
-      target.queues_producers.push(b);
-      present.queues_producers = true;
     } else if (type === "durable_objects.bindings" && b) {
-      target.durable_objects.push(b);
-      present.durable_objects = true;
       if (!envName && typeof record.class_name === "string") {
         durableObjectClasses.push({
           name: b,
@@ -294,15 +265,17 @@ function parseTomlMinimal(content: string, configPath: string): ParsedWorkerConf
     } else if (currentSection === "vars") {
       topLevel.vars.push(key);
       varsValues[key] = strVal;
-    } else if (currentSection === "ai" && key === "binding") {
-      topLevel.ai.push(strVal);
     } else {
-      const envVarsMatch = currentSection.match(/^env\.([a-zA-Z0-9_-]+)\.vars$/);
-      if (envVarsMatch) {
-        const envName = envVarsMatch[1];
-        envBindings[envName] ??= emptyBindingSet();
-        envBindings[envName].vars.push(key);
+      const [, envName, section] = currentSection.match(/^(?:env\.([a-zA-Z0-9_-]+)\.)?(.+)$/)!;
+      const target = envName ? (envBindings[envName] ??= emptyBindingSet()) : topLevel;
+      const root = section.split(".")[0];
+      if (section === "vars") {
+        target.vars.push(key);
         varsValues[`${envName}.${key}`] = strVal;
+      } else if (section === "secrets" && key === "required") {
+        for (const m of rawVal.matchAll(/["']([^"']+)["']/g)) addBinding(target, "secrets", m[1]);
+      } else if (key === (NAME_KEYED.has(root) ? "name" : "binding") && !NOT_BINDINGS.has(root)) {
+        addBinding(target, root, strVal);
       }
     }
   }
@@ -525,22 +498,43 @@ export function collectTsFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+// Reads the members of `Env`/`CloudflareEnv`, following `extends` (`wrangler types` puts them in
+// `__BaseEnv_Env`). Every declaration is merged: runtime types also declare empty `Env` interfaces.
 function parseDtsEnvKeys(projectDir: string): { file: string; keys: Set<string> } | null {
   const candidates = ["worker-configuration.d.ts", "env.d.ts", "cloudflare-env.d.ts"];
   for (const name of candidates) {
     const p = join(projectDir, name);
     if (!existsSync(p)) continue;
-    const content = readFileSync(p, "utf8");
+    const content = stripJsonComments(readFileSync(p, "utf8"));
     const keys = new Set<string>();
-    const blockMatch = content.match(/interface\s+(?:Env|CloudflareEnv)\s*\{([\s\S]*?)\}/);
-    if (blockMatch) {
-      const body = blockMatch[1];
-      for (const line of body.split(/\r?\n/)) {
-        const m = line.trim().match(/^([a-zA-Z0-9_]+)\??\s*:/);
-        if (m) keys.add(m[1]);
+    const queue = ["Env", "CloudflareEnv"];
+    const seen = new Set(queue);
+    let found = false;
+    for (const iface of queue) {
+      const decl = new RegExp(`\\binterface\\s+${iface}(?![\\w$])([^{;]*)\\{`, "g");
+      let match: RegExpExecArray | null;
+      while ((match = decl.exec(content)) !== null) {
+        found = true;
+        for (const parent of match[1].replace(/^\s*extends/, "").split(",")) {
+          const base = parent.trim().split(".").pop()!;
+          if (/^[\w$]+$/.test(base) && !seen.has(base)) {
+            seen.add(base);
+            queue.push(base);
+          }
+        }
+        // Take keys at the interface's own depth only, not from nested object types.
+        let depth = 1;
+        let own = "";
+        for (let i = decl.lastIndex; i < content.length && depth > 0; i++) {
+          const ch = content[i];
+          if (ch === "{") depth++;
+          else if (ch === "}") depth--;
+          else if (depth === 1) own += ch;
+        }
+        for (const m of own.matchAll(/(?:^|[;\n])\s*(?:readonly\s+)?["']?([\w$]+)["']?\??\s*:/g)) keys.add(m[1]);
       }
-      return { file: name, keys };
     }
+    if (found) return { file: name, keys };
   }
   return null;
 }
@@ -603,29 +597,15 @@ export function checkEnvMatrix(
   }
 
   // WD101: Non-inherited bindings in [env.<name>]
-  const bindingCategories: Array<keyof BindingSet> = [
-    "d1_databases",
-    "kv_namespaces",
-    "r2_buckets",
-    "services",
-    "queues_producers",
-    "workflows",
-    "durable_objects",
-    "vars",
-    "ai",
-    "hyperdrive",
-    "vectorize"
-  ];
-
   const envNames = targetEnv
     ? Object.keys(parsedConfig.envBindings).filter((e) => e === targetEnv)
     : Object.keys(parsedConfig.envBindings);
 
   for (const envName of envNames) {
     const envSet = parsedConfig.envBindings[envName];
-    for (const category of bindingCategories) {
-      const topList = parsedConfig.topLevelBindings[category];
-      const envList = envSet[category];
+    for (const [category, topList] of Object.entries(parsedConfig.topLevelBindings)) {
+      if (INHERITED.has(category)) continue;
+      const envList = envSet[category] ?? [];
       for (const bindingName of topList) {
         if (!envList.includes(bindingName)) {
           const codeRef = referencedInCode.get(bindingName);
